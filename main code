@@ -1,0 +1,255 @@
+# -*- coding: utf-8 -*-
+"""
+
+使用特征选择的回归分析
+"""
+
+import sys
+import numpy as np
+import os
+from scipy import stats
+import matplotlib.pyplot as plt
+import pickle
+from joblib import Parallel, delayed
+from scipy.stats import pearsonr
+from statsmodels.stats.multitest import multipletests
+
+# 自定义模块导入
+sys.path.append(r'C:\Users\DELL\Documents\glass_plot')
+from plot_corr_scatter_CHN import plot_corr_scatter
+from load_mat_data import load_mat_data
+from cross_svr import repeated_kfold_final_corr
+
+# ===================== 参数配置 =====================
+# 路径配置
+MAT_PATH = r'D:\restdata\2026\Results\liner_network116\regressionRT\All702_23_Combined_FeatureMatrix.mat'
+BEHA_PATH = r'D:\restdata\2026\Results\liner_network116\regressionRT\RT_diff23.mat'
+OUTPUT_PATH = r'D:\restdata\2026\Results\liner_network116\regressionRT'
+
+# 实验参数
+N_SUBJECT = 23
+N_SPLITS = 10
+N_JOBS = -1  # 使用所有CPU核心
+
+# 行为指标类型
+BEHA_TYPES = ['RT_CC_PC', 'RT_CF_PF']
+
+# 特征数量选择
+FEATURE_NUMS = [702, 500, 300, 200, 100, 90, 80, 70, 60, 50, 40, 30, 20, 10]
+
+# 颜色配置（用于绘图）
+COLORS = ['#FFBC00', '#92D050', '#00516A', '#F58A83', '#A076A1', 
+          '#00516A', '#822B4B', '#A076A1', '#38459B']
+
+# ===================== 辅助函数 =====================
+def pearsonr_parallel(data, behavior, n_jobs=N_JOBS):
+    """
+    并行计算每个特征与行为数据的Pearson相关系数
+    
+    Parameters:
+    -----------
+    data : ndarray, shape (n_samples, n_features)
+        特征矩阵
+    behavior : ndarray, shape (n_samples,)
+        行为数据
+    n_jobs : int
+        并行任务数
+    
+    Returns:
+    --------
+    r_values : ndarray
+        相关系数数组
+    p_values : ndarray
+        p值数组
+    """
+    n_features = data.shape[1]
+    results = Parallel(n_jobs=n_jobs)(
+        delayed(stats.pearsonr)(data[:, i], behavior) 
+        for i in range(n_features)
+    )
+    r_values = np.array([r for r, _ in results])
+    p_values = np.array([p for _, p in results])
+    return r_values, p_values
+
+
+def create_output_directory(beha_type, cond_name):
+    """创建输出目录"""
+    save_path = os.path.join(OUTPUT_PATH, beha_type, cond_name)
+    os.makedirs(save_path, exist_ok=True)
+    return save_path
+
+
+def save_results_pickle(results_dict, save_path):
+    """保存结果为pickle文件"""
+    with open(save_path, 'wb') as f:
+        pickle.dump(results_dict, f)
+
+
+def plot_feature_selection_curve(cond_name, beha_type, feature_nums, rmse_values):
+    """绘制特征选择曲线（特征数量 vs RMSE）"""
+    plt.figure(figsize=(6, 4))
+    plt.plot(feature_nums, rmse_values, marker='o', color='#00516A')
+    plt.gca().invert_xaxis()  # X轴反转（从多特征到少特征）
+    plt.xlabel('Number of features')
+    plt.ylabel('RMSE')
+    plt.title(f'{cond_name} | {beha_type}')
+    plt.grid(True, alpha=0.3)
+    
+    save_fig = os.path.join(OUTPUT_PATH, f'{cond_name}_{beha_type}_FeatureNum_vs_RMSE.png')
+    plt.savefig(save_fig, dpi=330, bbox_inches='tight')
+    plt.show()
+    plt.close()
+
+
+# ===================== 主程序 =====================
+def main():
+    # 1. 创建输出目录
+    os.makedirs(OUTPUT_PATH, exist_ok=True)
+    
+    # 2. 加载数据
+    print("=" * 70)
+    print("Loading data...")
+    FeatureMatrix = load_mat_data(MAT_PATH, 'Xtrain')  # shape: (2804, n_features)
+    
+    # 3. 提取静息态网络数据（仅前23个被试）
+    X_restnetwork = FeatureMatrix[0:N_SUBJECT, :]
+    
+    # 条件名称及对应数据字典
+    X_dict = {'restnetwork': X_restnetwork}
+    cond_names = list(X_dict.keys())
+    
+    # 4. 初始化结果字典
+    results = {
+        'r_values': [], 'p_values': [], 'q_values': [],
+        'rmse_values': [], 'actual_behav': [], 'predicted_behav': [],
+        'beha_types': [], 'stim_types': [], 'colors': [],
+        'num_features': [], 'selected_idx': []
+    }
+    
+    # 5. 对每个行为指标进行分析
+    for beha_type in BEHA_TYPES:
+        print(f"\n{'=' * 70}")
+        print(f"Processing behavior: {beha_type}")
+        
+        # 加载行为数据
+        beha_data = load_mat_data(BEHA_PATH, beha_type)
+        if beha_data.ndim == 2:
+            beha_data = beha_data.flatten()
+        behavior = beha_data[0:N_SUBJECT]  # 取前23个被试
+        
+        print(f"Behavior data shape: {behavior.shape}")
+        
+        # 对每个条件（静息态网络）进行分析
+        for cond_idx, (cond_name, X) in enumerate(X_dict.items()):
+            print(f"\n  Condition: {cond_name}")
+            
+            # 计算Pearson相关系数（用于特征选择）
+            r_vals, p_vals = pearsonr_parallel(X[0:N_SUBJECT, :], behavior)
+            
+            # 对不同特征数量进行测试
+            for n_feat in FEATURE_NUMS:
+                print(f"    Testing feature count: {n_feat}")
+                
+                # 特征选择：选择相关性最高的top-k特征
+                selected_idx = np.argsort(np.abs(r_vals))[-n_feat:]
+                
+                # 创建保存路径
+                save_path = create_output_directory(beha_type, cond_name)
+                
+                # 执行重复交叉验证回归
+                y_true, y_pred, r_val, p_val, rmse = repeated_kfold_final_corr(
+                    X[0:N_SUBJECT, selected_idx], 
+                    behavior, 
+                    n_repeats=100, 
+                    n_splits=N_SPLITS, 
+                    n_jobs=N_JOBS
+                )
+                
+                # 存储结果
+                results['r_values'].append(r_val)
+                results['p_values'].append(p_val)
+                results['rmse_values'].append(rmse)
+                results['actual_behav'].append(behavior)
+                results['predicted_behav'].append(y_pred)
+                results['beha_types'].append(beha_type)
+                results['stim_types'].append(cond_name)
+                results['colors'].append(COLORS[cond_idx % len(COLORS)])
+                results['num_features'].append(n_feat)
+                results['selected_idx'].append(selected_idx)
+                
+                # 保存中间结果
+                pkl_path = os.path.join(
+                    save_path, 
+                    f'BrainNet_index_classification_{beha_type}_{cond_name}_{n_feat}.pkl'
+                )
+                save_results_pickle(results, pkl_path)
+                
+                print(f"      Mean r = {r_val:.3f}, p = {p_val:.4f}, RMSE = {rmse:.3f}")
+    
+    # 6. 多重比较校正（FDR）
+    p_values = np.array(results['p_values'])
+    _, pvals_corrected, _, _ = multipletests(p_values, method='fdr_bh')
+    results['q_values'] = pvals_corrected.tolist()
+    
+    # 7. 打印最终结果并绘制散点图
+    print("\n" + "=" * 70)
+    print("Final Results:")
+    print("=" * 70)
+    
+    for idx, (stim, r_val, p_val, q_val, rmse, x, y, beha_type, color, num_feat) in enumerate(
+        zip(results['stim_types'], results['r_values'], results['p_values'],
+            results['q_values'], results['rmse_values'], results['actual_behav'],
+            results['predicted_behav'], results['beha_types'], 
+            results['colors'], results['num_features'])
+    ):
+        # 创建目录
+        target_dir = os.path.join(OUTPUT_PATH, beha_type)
+        os.makedirs(target_dir, exist_ok=True)
+        
+        # 打印结果
+        print(f"\n{stim}: {beha_type}")
+        print(f"  r = {r_val:.4f}, p = {p_val:.4f}, q = {q_val:.4f}, RMSE = {rmse:.4f}")
+        
+        # 绘制相关性散点图
+        plot_corr_scatter(
+            x=x, y=y, q_value=q_val, color=color,
+            title=None, xlabel=f'Actual {beha_type}', 
+            ylabel=f'Predicted {beha_type}',
+            save_path=os.path.join(target_dir, 
+                                   f'{stim}_predicted_results_{beha_type}_top_{num_feat}_training.png'),
+            bins=50, confidence_level=0.95
+        )
+    
+    # 8. 绘制特征选择曲线（RMSE vs 特征数量）
+    print("\n" + "=" * 70)
+    print("Plotting feature selection curves...")
+    
+    for beha_type in set(results['beha_types']):
+        for cond_name in set(results['stim_types']):
+            rmse_values = []
+            
+            for n_feat in FEATURE_NUMS:
+                # 查找对应条件、特征数量和行为类型的结果索引
+                indices = [
+                    i for i, (stim, num_feat, beha) in enumerate(
+                        zip(results['stim_types'], results['num_features'], results['beha_types'])
+                    )
+                    if stim == cond_name and num_feat == n_feat and beha == beha_type
+                ]
+                
+                if indices:
+                    rmse_vals = np.array(results['rmse_values'])[indices]
+                    rmse_values.append(rmse_vals.mean())
+                else:
+                    rmse_values.append(np.nan)
+            
+            # 绘制曲线
+            plot_feature_selection_curve(cond_name, beha_type, FEATURE_NUMS, rmse_values)
+    
+    print("\n" + "=" * 70)
+    print("Analysis completed!")
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+    main()
